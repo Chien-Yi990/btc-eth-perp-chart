@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BTC・ETH 永續合約盯盤</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d1116; --panel: #12181f; --line: #232c37;
+    --text: #dbe2ea; --muted: #8a97a6;
+    --up: #2ebd85; --down: #f6465d; --warn: #e3b341;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+    font-variant-numeric: tabular-nums;
+    display: flex; flex-direction: column; min-height: 100dvh;
+  }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+  button:focus-visible { outline: 2px solid #6ea8fe; outline-offset: 1px; }
+
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 12px; }
+  .intervals { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .intervals button { padding: 6px 12px; color: var(--muted); min-width: 44px; }
+  .intervals button + button { border-left: 1px solid var(--line); }
+  .intervals button:hover { color: var(--text); }
+  .intervals button[aria-pressed="true"] { background: #263241; color: #fff; }
+  .toggles { display: flex; gap: 8px; }
+  .toggles button { display: flex; align-items: center; gap: 7px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); }
+  .toggles i { width: 14px; height: 10px; border: 1px solid var(--c); border-radius: 2px; }
+  .toggles button[aria-pressed="true"] { color: var(--text); }
+  .toggles button[aria-pressed="true"] i { background: var(--c); }
+  .tz { color: var(--muted); font-size: 12px; margin-left: auto; }
+
+  .charts { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 0 8px 8px; }
+  .panel { display: flex; flex-direction: column; min-width: 0; min-height: 420px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .head { padding: 10px 12px 8px; border-bottom: 1px solid var(--line); }
+  .row1 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
+  .row1 h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .last { font-size: 22px; font-weight: 650; line-height: 1.2; }
+  .status { margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .status::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--warn); }
+  .status[data-state="live"]::before { background: var(--up); }
+  .status[data-state="error"] { color: var(--down); }
+  .status[data-state="error"]::before { background: var(--down); }
+  .stats { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 6px 0 0; }
+  .stats div { display: flex; gap: 6px; white-space: nowrap; }
+  .stats dt { color: var(--muted); font-size: 12px; line-height: 20px; }
+  .stats dd { margin: 0; font-size: 13px; line-height: 20px; }
+  .stale .last, .stale .stats dd { opacity: .4; }      /* 未連線時數字變淡：不是即時值 */
+  .up { color: var(--up); } .down { color: var(--down); }
+
+  .error { padding: 8px 12px; background: #3a171d; color: #ffc9d0; font-size: 13px; border-bottom: 1px solid #6b2530; }
+  .error[hidden] { display: none; }
+  .chart { flex: 1; min-height: 0; position: relative; }
+
+  @media (max-width: 800px) {
+    .charts { grid-template-columns: 1fr; }
+    .panel { height: 78dvh; min-height: 400px; }
+    .toolbar { gap: 8px; padding: 8px; }
+    .intervals { width: 100%; }
+    .intervals button { flex: 1; padding: 8px 0; min-width: 0; }
+    .toggles button { padding: 7px 12px; }
+    .stats { gap: 2px 16px; }
+  }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <div class="intervals" id="intervals" role="group" aria-label="K 線週期"></div>
+  <div class="toggles" role="group" aria-label="顯示區域">
+    <button type="button" data-side="support" aria-pressed="true" style="--c:var(--up)"><i></i>支撐</button>
+    <button type="button" data-side="resistance" aria-pressed="true" style="--c:var(--down)"><i></i>壓力</button>
+  </div>
+  <span class="tz">台北時間 UTC+8</span>
+</div>
+<div class="error" id="fatal" role="alert" hidden></div>
+<main class="charts" id="charts"></main>
+
+<script>
+'use strict';
+
+/* =====================================================================
+ * 參數設定：要調整請改這裡，存檔後重新整理網頁
+ * ===================================================================== */
+const CONFIG = {
+  // ---- 支撐與壓力演算法 ----
+  PIVOT_BARS: 5,          // 轉折點左右各需幾根 K 線
+  ATR_PERIOD: 14,         // ATR 週期
+  CLUSTER_ATR: 0.5,       // 轉折點與區域均價的價差在幾倍 ATR 內，合併成同一區
+  MAX_HEIGHT_ATR: 1.0,    // 區域高度上限（ATR 倍數）
+  MIN_TOUCHES: 2,         // 至少觸碰幾次才有效（連續 K 線只算 1 次）
+  BREAK_ATR: 0.2,         // 收盤價超出區域幾倍 ATR 視為突破失效
+  MAX_ZONES: 3,           // 支撐、壓力各最多顯示幾區
+  HALF_LIFE_BARS: 100,    // 強度半衰期：每過幾根 K 線，一次觸碰的分數減半
+
+  // ---- 區域外觀 ----
+  SUPPORT_RGB: '46,189,133',
+  RESISTANCE_RGB: '246,70,93',
+  MIN_OPACITY: 0.12,      // 最弱區域的不透明度
+  MAX_OPACITY: 0.36,      // 最強區域的不透明度
+  AUTOSCALE_EXTRA: 0.5,   // 為了讓區域入鏡，價格軸上下最多各多留幾倍的可見 K 線高度（0 = 不調整）
+
+  // ---- 圖表與資料 ----
+  SYMBOLS: [
+    { symbol: 'BTCUSDT', title: 'BTCUSDT 永續', decimals: 1 },
+    { symbol: 'ETHUSDT', title: 'ETHUSDT 永續', decimals: 2 },
+  ],
+  INTERVALS: ['1m', '5m', '15m', '1h', '4h', '1d'],
+  DEFAULT_INTERVAL: '15m',
+  HISTORY_LIMIT: 500,     // 歷史 K 線根數，也是計算區域所用的最多根數
+  STALE_MS: 10000,        // 幾毫秒沒收到 K 線就顯示錯誤並重連
+  RECONNECT_MIN_MS: 1000, // 重連等待時間：從最小值開始，每次失敗加倍，直到最大值
+  RECONNECT_MAX_MS: 30000,
+
+  REST_URL: 'https://fapi.binance.com/fapi/v1/klines',
+  WS_URL: 'wss://fstream.binance.com/market/stream?streams=',
+};
+
+// Lightweight Charts 鎖定 5.4.0；第二個網址是備援 CDN，integrity 確保檔案內容未被更動
+const LWC_URLS = [
+  'https://unpkg.com/lightweight-charts@5.4.0/dist/lightweight-charts.standalone.production.js',
+  'https://cdn.jsdelivr.net/npm/lightweight-charts@5.4.0/dist/lightweight-charts.standalone.production.js',
+];
+const LWC_INTEGRITY = 'sha384-oqMcaI4Wk8y8LxBb5ZeIshGgv++WObZxJFlX2Q4YR6G15wDLNptTLuNelkiGmQzX';
+
+const INTERVAL_MS = { '1m': 60e3, '5m': 300e3, '15m': 900e3, '1h': 3600e3, '4h': 14400e3, '1d': 86400e3 };
+const TAIPEI_OFFSET_S = 8 * 3600;
+const REST_MAX_LIMIT = 1500; // 幣安單次最多回傳根數
+
+/* =====================================================================
+ * 支撐與壓力演算法（純函式，只接受已收盤 K 線）
+ * bar = { t, o, h, l, c }
+ * ===================================================================== */
+
+// Wilder ATR；前 ATR_PERIOD 根資料不足時用累計平均
+function calcATR(bars, period) {
+  const atr = [];
+  let sum = 0;
+  for (let i = 0; i < bars.length; i++) {
+    const { h, l } = bars[i];
+    const pc = i ? bars[i - 1].c : bars[i].o;
+    const tr = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+    if (i < period) { sum += tr; atr.push(sum / (i + 1)); }
+    else atr.push((atr[i - 1] * (period - 1) + tr) / period);
+  }
+  return atr;
+}
+
+function isPivot(bars, i, n, side) {
+  for (let j = i - n; j <= i + n; j++) {
+    if (j === i) continue;
+    if (side === 'support' ? bars[j].l <= bars[i].l : bars[j].h >= bars[i].h) return false;
+  }
+  return true;
+}
+
+// 由群內轉折點決定區域範圍
+function makeZone(side, pivots, atr) {
+  const maxHeight = CONFIG.MAX_HEIGHT_ATR * atr;
+  const center = pivots.reduce((s, p) => s + p.price, 0) / pivots.length;
+  let lower, upper;
+  if (side === 'support') {
+    lower = Math.min(...pivots.map(p => p.price));
+    upper = Math.min(Math.max(...pivots.map(p => p.body)), lower + maxHeight);
+  } else {
+    upper = Math.max(...pivots.map(p => p.price));
+    lower = Math.max(Math.min(...pivots.map(p => p.body)), upper - maxHeight);
+  }
+  return { side, pivots, center, lower, upper };
+}
+
+function isBroken(zone, close, atr) {
+  const tolerance = CONFIG.BREAK_ATR * atr;
+  return zone.side === 'support' ? close < zone.lower - tolerance : close > zone.upper + tolerance;
+}
+
+// 把新轉折點併入最接近的區域；沒有夠近的就自成一區
+function addPivot(zones, side, pivot, atr) {
+  let zone = makeZone(side, [pivot], atr);
+  for (;;) {
+    let nearest = null, best = CONFIG.CLUSTER_ATR * atr;
+    for (const z of zones) {
+      const d = Math.abs(z.center - zone.center);
+      if (d <= best) { best = d; nearest = z; }
+    }
+    if (!nearest) break;
+    zones.splice(zones.indexOf(nearest), 1);
+    zone = makeZone(side, [...nearest.pivots, ...zone.pivots].sort((a, b) => a.i - b.i), atr);
+  }
+  zones.push(zone);
+}
+
+// 計算觸碰次數與強度：K 線的高低範圍碰到區域就算觸碰，連續 K 線合併為 1 次
+function scoreZone(zone, bars) {
+  let touches = 0, score = 0, first = -1, prev = false;
+  const end = bars.length - 1;
+  for (let i = zone.pivots[0].i; i <= end; i++) {
+    const hit = bars[i].l <= zone.upper && bars[i].h >= zone.lower;
+    if (hit && !prev) {
+      touches++;
+      score += Math.pow(0.5, (end - i) / CONFIG.HALF_LIFE_BARS);
+      if (first < 0) first = i;
+    }
+    prev = hit;
+  }
+  return { side: zone.side, lower: zone.lower, upper: zone.upper, touches, score, firstTime: first < 0 ? null : bars[first].t };
+}
+
+// 依時間順序逐根模擬：先判斷突破失效，再加入剛確認的轉折點，所以失效的區域不會復活
+function computeZones(bars) {
+  const n = CONFIG.PIVOT_BARS;
+  if (bars.length < 2 * n + 1) return [];
+  const atr = calcATR(bars, CONFIG.ATR_PERIOD);
+  const active = { support: [], resistance: [] };
+  for (let i = 0; i < bars.length; i++) {
+    for (const side of ['support', 'resistance']) {
+      active[side] = active[side].filter(z => !isBroken(z, bars[i].c, atr[i]));
+      const p = i - n;
+      if (p >= n && isPivot(bars, p, n, side)) {
+        const b = bars[p];
+        addPivot(active[side], side, side === 'support'
+          ? { i: p, price: b.l, body: Math.min(b.o, b.c) }
+          : { i: p, price: b.h, body: Math.max(b.o, b.c) }, atr[i]);
+      }
+    }
+  }
+  const price = bars[bars.length - 1].c;
+  const pick = side => active[side]
+    .map(z => scoreZone(z, bars))
+    .filter(z => z.touches >= CONFIG.MIN_TOUCHES && (side === 'support' ? z.lower <= price : z.upper >= price))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, CONFIG.MAX_ZONES);
+  const zones = [...pick('support'), ...pick('resistance')];
+  const top = Math.max(...zones.map(z => z.score), 0);
+  for (const z of zones) z.strength = z.score / top; // 0～1，決定顏色深淺
+  return zones;
+}
+
+/* =====================================================================
+ * 區域繪製：Lightweight Charts series primitive
+ * 全部畫在 K 線後方；座標在每次繪製時重新換算，所以縮放、拖曳時會跟著 K 線
+ * ===================================================================== */
+const toChartTime = ms => ms / 1000 + TAIPEI_OFFSET_S; // 官方建議作法：位移時間戳來呈現時區
+const rgbOf = side => side === 'support' ? CONFIG.SUPPORT_RGB : CONFIG.RESISTANCE_RGB;
+
+class ZonesPrimitive {
+  constructor(formatPrice, getBars) {
+    this.formatPrice = formatPrice;
+    this.getBars = getBars;
+    this.zones = [];
+    this.visible = { support: true, resistance: true };
+    // 色塊在最底層；標籤用 normal 層的 drawBackground，位於格線之上、K 線之下
+    const boxRenderer = { draw: target => this.draw(target, 'drawBoxes') };
+    const labelRenderer = { draw() {}, drawBackground: target => this.draw(target, 'drawLabels') };
+    this.views = [
+      { zOrder: () => 'bottom', renderer: () => boxRenderer },
+      { zOrder: () => 'normal', renderer: () => labelRenderer },
+    ];
+  }
+  attached({ chart, series, requestUpdate }) { this.chart = chart; this.series = series; this.requestUpdate = requestUpdate; }
+  detached() { this.chart = this.series = this.requestUpdate = null; }
+  paneViews() { return this.views; }
+  setZones(zones) { this.zones = zones; this.requestUpdate?.(); }
+  setVisible(side, on) { this.visible[side] = on; this.requestUpdate?.(); }
+  shown() { return this.zones.filter(z => this.visible[z.side]); }
+
+  // 讓附近的區域落在價格軸範圍內，但不把 K 線壓得太扁
+  autoscaleInfo(start, end) {
+    const bars = this.getBars();
+    let lo = Infinity, hi = -Infinity;
+    const to = Math.min(bars.length - 1, Math.ceil(end));
+    for (let i = Math.max(0, Math.floor(start)); i <= to; i++) { lo = Math.min(lo, bars[i].l); hi = Math.max(hi, bars[i].h); }
+    if (lo > hi) return null;
+    const extra = (hi - lo) * CONFIG.AUTOSCALE_EXTRA;
+    let minValue = lo, maxValue = hi;
+    for (const z of this.shown()) {
+      if (z.firstTime > bars[to].t) continue;
+      if (z.lower >= lo - extra) minValue = Math.min(minValue, z.lower);
+      if (z.upper <= hi + extra) maxValue = Math.max(maxValue, z.upper);
+    }
+    return { priceRange: { minValue, maxValue } };
+  }
+
+  draw(target, part) {
+    if (!this.chart) return;
+    const timeScale = this.chart.timeScale();
+    const half = timeScale.options().barSpacing / 2;
+    const boxes = [];
+    for (const z of this.shown()) {
+      const x = timeScale.timeToCoordinate(toChartTime(z.firstTime));
+      const y1 = this.series.priceToCoordinate(z.upper);
+      const y2 = this.series.priceToCoordinate(z.lower);
+      if (x !== null && y1 !== null && y2 !== null) boxes.push({ z, x: x - half, y1, y2 });
+    }
+    if (!boxes.length) return;
+    if (part === 'drawBoxes') target.useBitmapCoordinateSpace(scope => this.drawBoxes(scope, boxes));
+    else target.useMediaCoordinateSpace(scope => this.drawLabels(scope, boxes));
+  }
+
+  drawBoxes({ context: ctx, bitmapSize, horizontalPixelRatio: hr, verticalPixelRatio: vr }, boxes) {
+    const W = bitmapSize.width, H = bitmapSize.height;
+    const line = Math.max(1, Math.round(vr));
+    const rects = [];
+    for (const { z, x, y1, y2 } of boxes) {
+      const left = Math.max(-2 * line, Math.round(x * hr));
+      let top = Math.round(y1 * vr), bottom = Math.round(y2 * vr);
+      if (bottom - top < 2 * line) bottom = top + 2 * line; // 極薄的區域仍要看得到
+      if (left >= W || bottom < 0 || top > H) continue;
+      top = Math.max(top, -2 * line); bottom = Math.min(bottom, H + 2 * line);
+      rects.push({ z, left, top, bottom });
+    }
+    ctx.save();
+    for (const r of rects) {
+      const alpha = CONFIG.MIN_OPACITY + (CONFIG.MAX_OPACITY - CONFIG.MIN_OPACITY) * r.z.strength;
+      ctx.fillStyle = `rgba(${rgbOf(r.z.side)},${alpha})`;
+      ctx.fillRect(r.left, r.top, W - r.left, r.bottom - r.top);
+    }
+    // 支撐與壓力重疊處：改用綠紅相間的斜紋，避免混成一塊分不清的顏色
+    for (const a of rects) for (const b of rects) {
+      if (a.z.side !== 'support' || b.z.side !== 'resistance') continue;
+      const left = Math.max(a.left, b.left), top = Math.max(a.top, b.top), bottom = Math.min(a.bottom, b.bottom);
+      if (bottom > top) this.drawStripes(ctx, left, top, W, bottom, 7 * hr);
+    }
+    for (const r of rects) {
+      ctx.strokeStyle = `rgba(${rgbOf(r.z.side)},${0.35 + 0.45 * r.z.strength})`;
+      ctx.lineWidth = line;
+      ctx.strokeRect(r.left + line / 2, r.top + line / 2, W - r.left + 2 * line, r.bottom - r.top - line);
+    }
+    ctx.restore();
+  }
+
+  drawStripes(ctx, left, top, right, bottom, step) {
+    ctx.save();
+    ctx.beginPath(); ctx.rect(left, top, right - left, bottom - top); ctx.clip();
+    const h = bottom - top;
+    ['support', 'resistance'].forEach((side, k) => {
+      ctx.beginPath();
+      for (let x = left - h + k * step; x < right; x += 2 * step) {
+        ctx.moveTo(x, bottom); ctx.lineTo(x + h, top); ctx.lineTo(x + h + step, top); ctx.lineTo(x + step, bottom); ctx.closePath();
+      }
+      ctx.fillStyle = `rgba(${rgbOf(side)},0.38)`;
+      ctx.fill();
+    });
+    ctx.restore();
+  }
+
+  // 標籤靠右放在 K 線右側的留白處，互相太近時上下錯開；區域在畫面外時貼邊並加箭頭
+  drawLabels({ context: ctx, mediaSize }, boxes) {
+    const { width: W, height: H } = mediaSize;
+    const compact = W < 480;
+    const font = compact ? 10 : 11, lineH = font + 3, pad = 4;
+    ctx.save();
+    ctx.font = `${font}px system-ui, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif`;
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    const labels = boxes.filter(b => b.x < W).map(({ z, y1, y2 }) => {
+      const arrow = y2 < 0 ? '▲ ' : y1 > H ? '▼ ' : '';
+      const name = arrow + (z.side === 'support' ? '支撐' : '壓力');
+      const range = `${this.formatPrice(z.lower)}–${this.formatPrice(z.upper)}`;
+      const hits = `觸碰 ${z.touches} 次`;
+      const lines = compact ? [`${name} ${hits}`, range] : [`${name} ${range} ${hits}`];
+      return { z, lines, h: lines.length * lineH + 2, y: (Math.max(0, y1) + Math.min(H, y2)) / 2, order: (y1 + y2) / 2 };
+    }).sort((a, b) => a.order - b.order);
+    let edge = 2;
+    for (const l of labels) { l.top = Math.max(edge, l.y - l.h / 2); edge = l.top + l.h + 1; }
+    edge = H - 2;
+    for (const l of [...labels].reverse()) { l.top = Math.min(l.top, edge - l.h); edge = l.top - 1; }
+    for (const l of labels) {
+      const w = Math.max(...l.lines.map(s => ctx.measureText(s).width)) + pad * 2;
+      const right = W - 4;
+      ctx.fillStyle = 'rgba(13,17,22,0.78)';
+      ctx.fillRect(right - w, l.top, w, l.h);
+      ctx.fillStyle = `rgb(${rgbOf(l.z.side)})`;
+      ctx.fillRect(right - w, l.top, 2, l.h);
+      ctx.fillStyle = l.z.side === 'support' ? '#a5ecd0' : '#ffc0c9';
+      l.lines.forEach((s, i) => ctx.fillText(s, right - pad, l.top + 1 + lineH * (i + 0.5)));
+    }
+    ctx.restore();
+  }
+}
+
+/* =====================================================================
+ * 單一合約面板：圖表 + 自己的 WebSocket 連線
+ * ===================================================================== */
+const pad2 = n => String(n).padStart(2, '0');
+function formatTaipei(chartTime) { // chartTime 已位移成台北時間，直接以 UTC 讀取
+  const d = new Date(chartTime * 1000);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+}
+
+class Panel {
+  constructor(cfg, container) {
+    this.cfg = cfg;
+    this.bars = [];        // { t, o, h, l, c, n: 成交筆數, final: 是否已收盤 }
+    this.session = null;   // 目前連線；舊連線的事件一律忽略
+    this.retry = 0;
+    this.clockOffset = 0;  // 幣安時間 − 本機時間
+    const nf = new Intl.NumberFormat('en-US', { minimumFractionDigits: cfg.decimals, maximumFractionDigits: cfg.decimals });
+    this.fmt = v => nf.format(v);
+
+    const el = this.el = document.createElement('section');
+    el.className = 'panel stale';
+    el.dataset.symbol = cfg.symbol;
+    el.innerHTML = `
+      <div class="head">
+        <div class="row1"><h2></h2><span class="last" data-f="last">—</span><span class="status" data-f="status" role="status"></span></div>
+        <dl class="stats">
+          <div><dt>標記價格</dt><dd data-f="mark">—</dd></div>
+          <div><dt>24 小時漲跌</dt><dd data-f="change">—</dd></div>
+          <div><dt>資金費率</dt><dd data-f="funding">—</dd></div>
+          <div><dt>下次結算倒數</dt><dd data-f="countdown">—</dd></div>
+        </dl>
+      </div>
+      <div class="error" data-f="error" role="alert" hidden></div>
+      <div class="chart" data-f="chart"></div>`;
+    el.querySelector('h2').textContent = cfg.title;
+    container.append(el);
+    this.ui = Object.fromEntries([...el.querySelectorAll('[data-f]')].map(e => [e.dataset.f, e]));
+    this.createChart();
+  }
+
+  createChart() {
+    const { createChart, CandlestickSeries, ColorType } = LightweightCharts;
+    const compact = this.ui.chart.clientWidth < 560;
+    this.chart = createChart(this.ui.chart, {
+      autoSize: true,
+      layout: { background: { type: ColorType.Solid, color: '#12181f' }, textColor: '#8a97a6', fontSize: compact ? 11 : 12 },
+      grid: { vertLines: { color: '#1b232d' }, horzLines: { color: '#1b232d' } },
+      crosshair: { mode: 0 },
+      rightPriceScale: { borderColor: '#232c37' },
+      timeScale: { borderColor: '#232c37', timeVisible: true, secondsVisible: false, barSpacing: compact ? 5 : 6, rightOffsetPixels: compact ? 118 : 215 },
+      localization: { locale: 'zh-TW', priceFormatter: this.fmt, timeFormatter: formatTaipei },
+      handleScroll: { vertTouchDrag: false }, // 手機上下滑動時捲動頁面
+    });
+    this.series = this.chart.addSeries(CandlestickSeries, {
+      upColor: '#2ebd85', downColor: '#f6465d', wickUpColor: '#2ebd85', wickDownColor: '#f6465d', borderVisible: false,
+      priceFormat: { type: 'price', precision: this.cfg.decimals, minMove: 1 / 10 ** this.cfg.decimals },
+    });
+    this.zones = new ZonesPrimitive(this.fmt, () => this.bars);
+    this.series.attachPrimitive(this.zones);
+  }
+
+  /* ---------- 連線 ---------- */
+  setInterval(interval) {
+    this.closeSession();
+    this.interval = interval;
+    this.retry = 0;
+    this.bars = [];
+    this.zonesKey = null;
+    this.zones.setZones([]);
+    this.series.setData([]);
+    this.ui.error.hidden = true;
+    this.connect();
+  }
+
+  closeSession() {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    const s = this.session;
+    this.session = null;
+    if (!s) return;
+    s.abort.abort();
+    s.ws.onopen = s.ws.onmessage = s.ws.onerror = s.ws.onclose = null;
+    s.ws.close();
+  }
+
+  connect() {
+    this.closeSession();
+    this.setStatus('connecting', this.retry ? `重新連線中（第 ${this.retry} 次）` : '連線中');
+    const sym = this.cfg.symbol.toLowerCase();
+    const streams = [`${sym}@kline_${this.interval}`, `${sym}@markPrice@1s`, `${sym}@ticker`];
+    let ws;
+    try {
+      ws = new WebSocket(CONFIG.WS_URL + streams.join('/'));
+    } catch {
+      // Safari 等瀏覽器在安全規則禁止連線時會直接拋出例外（例如 App 內的檔案預覽）
+      this.fail('目前的開啟方式禁止網頁連線到幣安，請改用瀏覽器直接開啟此檔案');
+      return;
+    }
+    const s = this.session = {
+      ws,
+      abort: new AbortController(),
+      opened: false, ready: false, pending: [], lastKlineAt: Date.now(),
+    };
+    s.ws.onopen = () => { s.opened = true; s.lastKlineAt = Date.now(); this.loadHistory(s); };
+    s.ws.onmessage = e => { if (this.session === s) this.onMessage(s, e.data); };
+    s.ws.onclose = e => { if (this.session === s) this.fail(s.opened ? `WebSocket 連線中斷（代碼 ${e.code}）` : '無法連上幣安合約 WebSocket'); };
+  }
+
+  fail(message, minDelay = 0) {
+    this.closeSession();
+    const backoff = Math.min(CONFIG.RECONNECT_MAX_MS, CONFIG.RECONNECT_MIN_MS * 2 ** this.retry);
+    const delay = Math.max(minDelay, backoff);
+    this.retry++;
+    this.setStatus('error', '未連線');
+    this.ui.error.textContent = `${message}。${Math.round(delay / 1000)} 秒後自動重連${this.bars.length ? '，圖上資料已停止更新' : ''}。`;
+    this.ui.error.hidden = false;
+    this.reconnectTimer = setTimeout(() => this.connect(), delay);
+  }
+
+  setStatus(state, text) {
+    this.ui.status.dataset.state = state;
+    this.ui.status.textContent = text;
+    this.el.classList.toggle('stale', state !== 'live');
+  }
+
+  /* ---------- 歷史 K 線：首次載入與補齊缺漏共用 ---------- */
+  async fetchKlines(s, params) {
+    const query = new URLSearchParams({ symbol: this.cfg.symbol, interval: this.interval, ...params });
+    const timer = setTimeout(() => s.abort.abort(), 15000);
+    try {
+      const res = await fetch(`${CONFIG.REST_URL}?${query}`, { signal: s.abort.signal, cache: 'no-store' });
+      if (!res.ok) throw Object.assign(new Error(), { status: res.status });
+      const rows = await res.json();
+      // 最後一根可能尚未收盤，先當作未收盤，等 WebSocket 確認
+      return rows.map((r, i) => ({ t: r[0], o: +r[1], h: +r[2], l: +r[3], c: +r[4], n: r[8], final: i < rows.length - 1 }));
+    } finally { clearTimeout(timer); }
+  }
+
+  async loadHistory(s) {
+    s.ready = false;
+    try {
+      let rows = null;
+      if (this.bars.length) {
+        // 從第一根未確認收盤的 K 線開始補
+        const from = this.bars.find(b => !b.final) ?? this.bars[this.bars.length - 1];
+        rows = await this.fetchKlines(s, { startTime: from.t, limit: REST_MAX_LIMIT });
+        if (this.session !== s) return;
+        if (rows.length >= REST_MAX_LIMIT) rows = null; // 缺太多，整段重載
+        else rows.forEach(b => this.upsert(b));
+      }
+      if (!rows) {
+        rows = await this.fetchKlines(s, { limit: CONFIG.HISTORY_LIMIT });
+        if (this.session !== s) return;
+        if (!rows.length) throw new Error('empty');
+        this.bars = rows;
+        this.series.setData(rows.map(b => this.toCandle(b)));
+        this.chart.timeScale().resetTimeScale();
+        this.chart.priceScale('right').applyOptions({ autoScale: true });
+      }
+    } catch (err) {
+      if (this.session !== s) return;
+      if (err.status === 429 || err.status === 418) this.fail(`歷史 K 線請求過於頻繁，被幣安限流（HTTP ${err.status}）`, 60000);
+      else if (err.status === 451 || err.status === 403) this.fail(`幣安拒絕此網路存取合約資料（HTTP ${err.status}，可能是地區限制）`);
+      else if (err.status) this.fail(`歷史 K 線載入失敗（HTTP ${err.status}）`);
+      // 幣安以地區限制拒絕時，瀏覽器讀不到狀態碼，只會看到一般的網路錯誤
+      else this.fail('歷史 K 線載入失敗（網路異常、逾時，或所在地區被幣安限制）');
+      return;
+    }
+    s.ready = true;
+    const pending = s.pending;
+    s.pending = [];
+    for (const b of pending) this.applyLive(s, b, true);
+    this.refreshZones();
+    if (pending.length) this.markLive();
+  }
+
+  /* ---------- 即時資料 ---------- */
+  onMessage(s, raw) {
+    const d = JSON.parse(raw).data;
+    if (!d || d.s !== this.cfg.symbol) return;
+    this.clockOffset = d.E - Date.now();
+    if (d.e === 'kline') {
+      const k = d.k;
+      if (k.i !== this.interval) return;
+      s.lastKlineAt = Date.now();
+      const bar = { t: k.t, o: +k.o, h: +k.h, l: +k.l, c: +k.c, n: k.n, final: k.x };
+      if (!s.ready) { s.pending.push(bar); return; }
+      this.applyLive(s, bar, false);
+      if (s.ready) this.markLive();
+    } else if (d.e === 'markPriceUpdate') {
+      this.ui.mark.textContent = this.fmt(+d.p);
+      const r = +d.r * 100;
+      this.ui.funding.textContent = `${r > 0 ? '+' : ''}${r.toFixed(4)}%`;
+      this.nextFunding = d.T;
+      this.updateCountdown();
+    } else if (d.e === '24hrTicker') {
+      const p = +d.P;
+      this.ui.change.textContent = `${p > 0 ? '+' : ''}${p.toFixed(2)}%`;
+      this.ui.change.className = p > 0 ? 'up' : p < 0 ? 'down' : '';
+    }
+  }
+
+  markLive() {
+    this.retry = 0;
+    this.ui.error.hidden = true;
+    if (this.ui.status.dataset.state !== 'live') this.setStatus('live', '即時連線');
+  }
+
+  // afterFill：剛補過資料，不再觸發補資料，避免無限循環
+  applyLive(s, bar, afterFill) {
+    const last = this.bars[this.bars.length - 1];
+    if (!afterFill && bar.t > last.t && (!last.final || bar.t > last.t + INTERVAL_MS[this.interval])) {
+      // 中間有缺，或上一根沒收到收盤確認：先向 REST 補齊（稍等讓 REST 更新）再套用
+      s.ready = false;
+      s.pending.push(bar);
+      setTimeout(() => { if (this.session === s) this.loadHistory(s); }, 500);
+      return;
+    }
+    const isNew = bar.t > last.t;
+    this.upsert(bar);
+    if (bar.final || isNew) this.refreshZones();
+  }
+
+  toCandle(b) { return { time: toChartTime(b.t), open: b.o, high: b.h, low: b.l, close: b.c }; }
+
+  // 同一根 K 線（開盤時間相同）更新，新的才新增
+  upsert(bar) {
+    const bars = this.bars, last = bars[bars.length - 1];
+    if (bar.t > last.t) {
+      last.final = true; // 新的一根已開始，上一根必定收盤
+      bars.push(bar);
+      this.series.update(this.toCandle(bar));
+    } else {
+      let i = bars.length - 1;
+      while (i >= 0 && bars[i].t > bar.t) i--;
+      if (i < 0 || bars[i].t !== bar.t) return;
+      if (!bar.final && (bars[i].final || bar.n < bars[i].n)) return; // 較舊的快照，不可蓋掉較新的
+      bars[i] = bar;
+      this.series.update(this.toCandle(bar), i < bars.length - 1);
+    }
+    this.showLast();
+  }
+
+  showLast() {
+    const price = this.bars[this.bars.length - 1].c;
+    if (price !== this.lastPrice) {
+      this.ui.last.className = `last ${this.lastPrice === undefined ? '' : price > this.lastPrice ? 'up' : 'down'}`;
+      this.lastPrice = price;
+    }
+    this.ui.last.textContent = this.fmt(price);
+  }
+
+  // 只有已收盤 K 線變動時才重算
+  refreshZones() {
+    const closed = this.bars.filter(b => b.final).slice(-CONFIG.HISTORY_LIMIT);
+    const lastClosed = closed[closed.length - 1];
+    if (!lastClosed) return;
+    const key = `${closed[0].t}|${lastClosed.t}|${lastClosed.c}|${closed.length}`;
+    if (key === this.zonesKey) return;
+    this.zonesKey = key;
+    this.zones.setZones(computeZones(closed));
+  }
+
+  /* ---------- 每秒檢查 ---------- */
+  tick() {
+    this.updateCountdown();
+    const s = this.session;
+    if (s && Date.now() - s.lastKlineAt > CONFIG.STALE_MS) {
+      const sec = CONFIG.STALE_MS / 1000;
+      this.fail(s.opened ? `已連線，但 ${sec} 秒沒收到 K 線` : `連線逾時，${sec} 秒內連不上幣安合約 WebSocket`);
+    }
+  }
+
+  updateCountdown() {
+    if (!this.nextFunding) return;
+    const sec = Math.max(0, Math.floor((this.nextFunding - Date.now() - this.clockOffset) / 1000));
+    this.ui.countdown.textContent = `${pad2(Math.floor(sec / 3600))}:${pad2(Math.floor(sec / 60) % 60)}:${pad2(sec % 60)}`;
+  }
+}
+
+/* =====================================================================
+ * 啟動
+ * ===================================================================== */
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement('script');
+    Object.assign(el, { src, integrity: LWC_INTEGRITY, crossOrigin: 'anonymous', onload: resolve, onerror: reject });
+    document.head.append(el);
+  });
+}
+
+async function main() {
+  for (const url of LWC_URLS) {
+    try { await loadScript(url); break; } catch { /* 換下一個 CDN */ }
+  }
+  if (!window.LightweightCharts) {
+    const box = document.getElementById('fatal');
+    box.textContent = '圖表元件 Lightweight Charts 載入失敗，請檢查網路後重新整理。';
+    box.hidden = false;
+    return;
+  }
+
+  const panels = CONFIG.SYMBOLS.map(cfg => new Panel(cfg, document.getElementById('charts')));
+
+  const group = document.getElementById('intervals');
+  const select = interval => {
+    for (const b of group.children) b.setAttribute('aria-pressed', b.textContent === interval);
+    panels.forEach(p => p.setInterval(interval));
+  };
+  for (const interval of CONFIG.INTERVALS) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = interval;
+    b.onclick = () => { if (b.getAttribute('aria-pressed') !== 'true') select(interval); };
+    group.append(b);
+  }
+  for (const b of document.querySelectorAll('.toggles button')) {
+    b.onclick = () => {
+      const on = b.getAttribute('aria-pressed') !== 'true';
+      b.setAttribute('aria-pressed', on);
+      panels.forEach(p => p.zones.setVisible(b.dataset.side, on));
+    };
+  }
+
+  select(CONFIG.DEFAULT_INTERVAL);
+  setInterval(() => panels.forEach(p => p.tick()), 1000);
+  addEventListener('online', () => panels.forEach(p => { p.retry = 0; p.connect(); }));
+}
+main();
+</script>
+</body>
+</html>
